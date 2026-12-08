@@ -6,17 +6,8 @@
 name: "CodeQL"
 
 on:
-  push:
-    branches:
-      - main
-      - 1.0.x
-  pull_request:
-    # The branches below must be a subset of the branches above
-    branches:
-      - main
-      - 1.0.x
-  schedule:
-    - cron: '0 12 * * 6'
+  # seal: push/pull_request/schedule triggers removed so the fork does not run CodeQL on push
+  workflow_dispatch: {}
 permissions: read-all
 jobs:
   analyze:

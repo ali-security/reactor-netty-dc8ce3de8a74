@@ -1,0 +1,141 @@
+// Seal fork-CI harness (Gradle init script, copied into ~/.gradle/init.d by check_transport.yml).
+// 1. Disables non-test gates that upstream chains into `check` (japicmp API diff, checkstyle/nohttp,
+//    jacoco report, spotless); they never execute code and nothing shipped depends on them.
+// 2. Prints, as the last output of the build, the FINAL outcome of every test (after upstream's
+//    org.gradle.test-retry maxRetries=1), a pass/fail/skip count per Test task, and one line per
+//    skipped test naming the annotation/assumption in the test source that skips it.
+
+def sealGate = { String n ->
+	n == 'japicmp' || n == 'downloadBaseline' || n == 'jacocoTestReport' ||
+			n.startsWith('checkstyle') || n.startsWith('nohttp') || n.startsWith('spotless')
+}
+
+gradle.taskGraph.whenReady { graph ->
+	graph.allTasks.each { t ->
+		if (sealGate(t.name)) {
+			t.enabled = false
+			println "[seal] non-test gate disabled: ${t.path}"
+		}
+	}
+}
+
+def sealResults = new LinkedHashMap<String, LinkedHashMap<String, Object>>() // task -> (testKey -> info)
+
+def sealSkipReason = { File projectDir, String className, String methodName ->
+	String outer = className.contains('$') ? className.substring(0, className.indexOf('$')) : className
+	String rel = outer.replace('.', '/') + '.java'
+	File src = null
+	File srcRoot = new File(projectDir, 'src')
+	if (srcRoot.isDirectory()) {
+		srcRoot.eachDir { d ->
+			File f = new File(d, 'java/' + rel)
+			if (src == null && f.isFile()) {
+				src = f
+			}
+		}
+	}
+	if (src == null) {
+		return 'test source not found'
+	}
+	List<String> lines = src.readLines()
+	String m = methodName.replaceAll(/[\(\[].*$/, '').trim()
+	int idx = lines.findIndexOf { it =~ /\bvoid\s+${java.util.regex.Pattern.quote(m)}\s*\(/ }
+	List<String> found = []
+	if (idx >= 0) {
+		for (int i = idx - 1; i >= Math.max(0, idx - 12); i--) {
+			String l = lines[i].trim()
+			if (l.startsWith('@') && (l =~ /Disabled|Enabled|Ignore|Assume/)) {
+				found << l
+			}
+			if (l.startsWith('}') || l.endsWith(';')) {
+				break
+			}
+		}
+		for (int i = idx + 1; i < Math.min(lines.size(), idx + 25); i++) {
+			String l = lines[i].trim()
+			if (l =~ /assume|Assumptions\./) {
+				found << l
+				break
+			}
+		}
+	}
+	if (found.isEmpty()) {
+		int cls = lines.findIndexOf { it =~ /\bclass\s+\w+/ }
+		for (int i = Math.max(0, cls - 8); i < cls && cls > 0; i++) {
+			String l = lines[i].trim()
+			if (l.startsWith('@') && (l =~ /Disabled|Enabled|Ignore/)) {
+				found << ('class-level ' + l)
+			}
+		}
+	}
+	return found.isEmpty() ? 'no skip annotation found in source (dynamic/assumption in shared setup)' : found.join(' ; ')
+}
+
+// Per-OS test exclusions, set by the workflow in SEAL_TEST_EXCLUDES (comma-separated
+// class.method patterns); the reason for each is documented next to it in check_transport.yml.
+def sealExcludes = (System.getenv('SEAL_TEST_EXCLUDES') ?: '').split(',').collect { it.trim() }.findAll { it }
+
+allprojects { p ->
+	p.tasks.withType(Test).configureEach { Test t ->
+		if (!sealExcludes.isEmpty()) {
+			t.filter.failOnNoMatchingTests = false
+			sealExcludes.each { t.filter.excludeTestsMatching(it) }
+		}
+		t.afterTest { desc, result ->
+			String task = t.path
+			String key = "${desc.className}.${desc.name}"
+			def perTask = sealResults.computeIfAbsent(task) { new LinkedHashMap<String, Object>() }
+			def info = perTask.get(key)
+			if (info == null) {
+				info = [attempts: [], className: desc.className, name: desc.name, projectDir: p.projectDir, exc: null]
+				perTask.put(key, info)
+			}
+			info.attempts << result.resultType.toString()
+			if (result.exception != null) {
+				info.exc = result.exception.toString().readLines().find() ?: ''
+			}
+		}
+	}
+}
+
+gradle.buildFinished { br ->
+	if (sealResults.isEmpty()) {
+		return // jar-only invocation after the test run: keep the test report as the last summary in the log
+	}
+	println ''
+	println '==================== SEAL TEST REPORT (final outcome per test, after upstream test-retry) ===================='
+	int tt = 0, tp = 0, tf = 0, ts = 0, tr = 0
+	List<String> skipLines = []
+	List<String> failLines = []
+	List<String> retryLines = []
+	sealResults.each { task, perTask ->
+		int n = 0, pass = 0, fail = 0, skip = 0, retried = 0
+		perTask.each { key, info ->
+			n++
+			String last = info.attempts[-1]
+			if (last == 'SUCCESS') {
+				pass++
+				if (info.attempts.contains('FAILURE')) {
+					retried++
+					retryLines << "RETRIED-THEN-PASSED ${task} ${key}"
+				}
+			}
+			else if (last == 'SKIPPED') {
+				skip++
+				String why = info.exc ? "aborted: ${info.exc}" : sealSkipReason(info.projectDir, info.className, info.name)
+				skipLines << "SKIPPED ${task} ${key} -- reason: ${why}"
+			}
+			else {
+				fail++
+				failLines << "FAILED ${task} ${key} -- ${info.exc}"
+			}
+		}
+		tt += n; tp += pass; tf += fail; ts += skip; tr += retried
+		println "TASK ${task}: tests=${n} passed=${pass} failed=${fail} skipped=${skip} retried-then-passed=${retried}"
+	}
+	sealExcludes.each { println "EXCLUDED on this OS (SEAL_TEST_EXCLUDES, see check_transport.yml): ${it}" }
+	retryLines.each { println it }
+	failLines.each { println it }
+	skipLines.each { println it }
+	println "SEAL TEST SUMMARY FINAL: tests=${tt} passed=${tp} failed=${tf} skipped=${ts} retried-then-passed=${tr} build=${br.failure == null ? 'SUCCESS' : 'FAILURE'}"
+}

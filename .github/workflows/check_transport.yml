@@ -1,58 +1,69 @@
 name: Check Matrix
 
 on:
-  pull_request: {}
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :reactor-netty-http:test --tests FooTest); empty runs the full check'
+        required: false
+        default: ''
 permissions: read-all
 jobs:
-  preliminary:
-    name: preliminary sanity checks
-    runs-on: ubuntu-20.04
-    steps:
-      - uses: actions/checkout@v2
-        with:
-          fetch-depth: 0 #needed by spotless
-      - uses: actions/setup-java@v2
-        with:
-          distribution: 'temurin'
-          java-version: 8
-      - name: spotless (license header)
-        if: always()
-        run: ./gradlew clean spotlessCheck -PspotlessFrom=origin/${{ github.base_ref }}
-      - name: api compatibility
-        if: always()
-        run: ./gradlew clean japicmp
-      - name: how to fix
-        if: failure()
-        # the foreground (38;5) color code 208 is orange. we also have bold, white bg (38;5;0;48;5;255m), white fg on black bg...
-        run: |
-          echo -e "\n\033[38;5;0;48;5;208m \u001b[1m How to deal with errors in preliminary job: \u001b[0m\033[0m"
-          echo "(Have a look at the steps above to see what failed exactly)"
-          echo -e "\n - \u001b[1mSpotless (license headers)\u001b[0m failures on touched java files \033[38;5;255;48;5;0m\u001b[1mcan be automatically fixed by running\u001b[0m:"
-          echo -e "   \033[38;5;0;48;5;255m ./gradlew spotlessApply \033[0m"
-          echo -e "\n - \u001b[1mAPI Compatibility\u001b[0m failures should be considered carefully and \033[38;5;255;48;5;0m\u001b[1mdiscussed with maintainers in the PR\u001b[0m"
-          echo "   If there are failures, the detail should be available in the logs of the api compatibility step above"
-          echo ""
-          exit -1
-
+  # seal: upstream's `preliminary` job (spotlessCheck license headers + japicmp API diff) only runs
+  # non-test gates, and spotless ratchets from github.base_ref, which only exists on pull_request.
   build:
-    needs: preliminary
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-20.04, macos-10.15, windows-2019]
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
         transport: [native, nio]
         exclude:
           # excludes native on Windows (there's none)
-          - os: windows-2019
+          - os: windows-latest
             transport: native
     steps:
-      - uses: actions/checkout@v2
-      - uses: gradle/wrapper-validation-action@v1
+      - uses: actions/checkout@v4
+      - uses: gradle/actions/wrapper-validation@v4
       - name: Set up JDK 1.8
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '8'
+          # seal: ubuntu legs (which build the release jar) pin Temurin 8u322, the JDK the 1.0.19 release was
+          # built with (jar manifest Created-By: 1.8.0_322 (Temurin)); macOS/windows keep upstream's '8' because
+          # 8u322 NIO on macos-15-intel times out across the http suite (bind/blocking-read timeouts, DNS failures).
+          java-version: ${{ matrix.os == 'ubuntu-latest' && '8.0.322+6' || '8' }}
+          cache: 'gradle'
+      - name: Seal init script (disable non-test gates, print final test summary and skip reasons)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cp .github/seal/seal-ci.gradle ~/.gradle/init.d/seal-ci.gradle
+          # repo.spring.io/plugins-release now answers 401 to anonymous requests and fails buildscript resolution
+          sed -i.bak '\|repo.spring.io/plugins-release|d' build.gradle && rm -f build.gradle.bak
+          # Maven Central intermittently answers 429 on the many test dependencies; retry with backoff
+          printf 'systemProp.org.gradle.internal.repository.max.retries=8\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n' >> ~/.gradle/gradle.properties
+      - name: Route multicast via loopback (macOS)
+        if: runner.os == 'macOS'
+        # seal: on macos-15-intel runners 224.0.0.0/4 routes to en0, where the multicast send in
+        # UdpServerTests.supportsUdpMulticast fails with "No route to host"; route it via lo0 so the test runs
+        run: sudo route -n change -net 224.0.0.0/4 -interface lo0
       - name: Build with Gradle
-        run: ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew clean :reactor-netty-http:jar ${{ inputs.test-filter }} --no-daemon -PforceTransport=${{ matrix.transport }}
+          else
+            ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+          fi
+      - name: Build release jar
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        run: ./gradlew :reactor-netty-http:jar --no-daemon
+      - name: Upload release jar
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reactor-netty-http-jar
+          path: reactor-netty-http/build/libs/reactor-netty-http-1.0.19.jar
+          if-no-files-found: error

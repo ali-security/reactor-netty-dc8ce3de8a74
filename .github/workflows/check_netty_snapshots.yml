@@ -1,8 +1,8 @@
 name: Check Netty SNAPSHOTS
 
 on:
-  schedule:
-    - cron: "0 14 * * *"
+  # seal: schedule trigger removed (nightly Netty SNAPSHOT check is not part of the release build)
+  workflow_dispatch: {}
 permissions: read-all
 jobs:
   build:
