@@ -23,6 +23,7 @@ import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
+import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http2.HttpConversionUtil;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
@@ -59,15 +60,18 @@ import java.security.cert.CertificateException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static reactor.netty.Metrics.CONNECTIONS_ACTIVE;
 import static reactor.netty.Metrics.CONNECTIONS_TOTAL;
 import static reactor.netty.Metrics.CONNECT_TIME;
@@ -127,6 +131,8 @@ class HttpMetricsHandlerTests extends BaseHttpTest {
 	 *  <li> /3 does not exists but is used by testNonExistingEndpoint, checkExpectationsNonExisting tests</li>
 	 *  <li> /4 is used by testServerConnectionsMicrometer test</li>
 	 *  <li> /5 is used by testServerConnectionsRecorder test</li>
+	 *  <li> /6 is used by testNonStandardMethodsDefaultMethodTagValue, testMethodTagValueFunction,
+	 *  testNonStandardMethodsCustomRecorder and testMethodTagValueFunctionCustomRecorder tests</li>
 	 * </ul>
 	 */
 	@BeforeEach
@@ -144,7 +150,10 @@ class HttpMetricsHandlerTests extends BaseHttpTest {
 										checkServerConnectionsMicrometer(req))))
 						.post("/5", (req, res) -> res.header("Connection", "close")
 								.send(req.receive().retain().doOnNext(b ->
-										checkServerConnectionsRecorder(req)))));
+										checkServerConnectionsRecorder(req))))
+						.route(req -> NON_STANDARD_METHODS_URI.equals(req.uri()),
+								(req, res) -> res.header("Connection", "close")
+										.sendString(req.receive().then(Mono.just("OK")))));
 
 		provider = ConnectionProvider.create("HttpMetricsHandlerTests", 1);
 		httpClient = createClient(provider, () -> disposableServer.address())
@@ -443,6 +452,143 @@ class HttpMetricsHandlerTests extends BaseHttpTest {
 
 		checkExpectationsExisting("testUriTagValueFunctionNotShared_2", sa.getHostString() + ":" + sa.getPort(),
 				2, serverCtx != null, numWrites[1], bytesWrite[1]);
+	}
+
+	/**
+	 * Requests with arbitrary (non-standard) HTTP methods must not produce a distinct
+	 * {@link reactor.netty.Metrics#METHOD} tag value per method, otherwise a client can
+	 * create an unbounded number of meters on the server.
+	 */
+	@ParameterizedTest
+	@MethodSource("httpCompatibleProtocols")
+	void testNonStandardMethodsDefaultMethodTagValue(HttpProtocol[] serverProtocols, HttpProtocol[] clientProtocols,
+			@Nullable ProtocolSslContextSpec serverCtx, @Nullable ProtocolSslContextSpec clientCtx) throws Exception {
+		disposableServer = customizeServerOptions(httpServer, serverCtx, serverProtocols).bindNow();
+
+		sendNonStandardMethods(customizeClientOptions(httpClient, clientCtx, clientProtocols));
+
+		String[] timerTags1 = new String[] {URI, NON_STANDARD_METHODS_URI, METHOD, "UNKNOWN", STATUS, "200"};
+		String[] timerTags2 = new String[] {URI, NON_STANDARD_METHODS_URI, METHOD, "UNKNOWN"};
+		awaitServerTimers(timerTags1, timerTags2);
+
+		checkTimer(SERVER_RESPONSE_TIME, timerTags1, NON_STANDARD_METHODS.length);
+		checkTimer(SERVER_DATA_SENT_TIME, timerTags1, NON_STANDARD_METHODS.length);
+		checkTimer(SERVER_DATA_RECEIVED_TIME, timerTags2, NON_STANDARD_METHODS.length);
+		for (String method : NON_STANDARD_METHODS) {
+			checkNoServerTimers(METHOD, method);
+		}
+	}
+
+	@ParameterizedTest
+	@MethodSource("httpCompatibleProtocols")
+	void testMethodTagValueFunction(HttpProtocol[] serverProtocols, HttpProtocol[] clientProtocols,
+			@Nullable ProtocolSslContextSpec serverCtx, @Nullable ProtocolSslContextSpec clientCtx) throws Exception {
+		disposableServer =
+				customizeServerOptions(httpServer, serverCtx, serverProtocols)
+						.metrics(true, Function.identity(), m -> "testMethodTagValueResolver")
+						.bindNow();
+
+		sendNonStandardMethods(customizeClientOptions(httpClient, clientCtx, clientProtocols));
+
+		String[] timerTags1 = new String[] {URI, NON_STANDARD_METHODS_URI, METHOD, "testMethodTagValueResolver", STATUS, "200"};
+		String[] timerTags2 = new String[] {URI, NON_STANDARD_METHODS_URI, METHOD, "testMethodTagValueResolver"};
+		awaitServerTimers(timerTags1, timerTags2);
+
+		checkTimer(SERVER_RESPONSE_TIME, timerTags1, NON_STANDARD_METHODS.length);
+		checkTimer(SERVER_DATA_SENT_TIME, timerTags1, NON_STANDARD_METHODS.length);
+		checkTimer(SERVER_DATA_RECEIVED_TIME, timerTags2, NON_STANDARD_METHODS.length);
+		for (String method : NON_STANDARD_METHODS) {
+			checkNoServerTimers(METHOD, method);
+		}
+	}
+
+	@Test
+	void testMethodTagValueFunctionNull() {
+		assertThatExceptionOfType(NullPointerException.class)
+				.isThrownBy(() -> httpServer.metrics(true, Function.identity(), null));
+		assertThatExceptionOfType(NullPointerException.class)
+				.isThrownBy(() -> httpServer.metrics(true, ServerMethodTagRecorder::new, Function.identity(), null));
+	}
+
+	@ParameterizedTest
+	@MethodSource("httpCompatibleProtocols")
+	void testNonStandardMethodsCustomRecorder(HttpProtocol[] serverProtocols, HttpProtocol[] clientProtocols,
+			@Nullable ProtocolSslContextSpec serverCtx, @Nullable ProtocolSslContextSpec clientCtx) throws Exception {
+		ServerMethodTagRecorder recorder = new ServerMethodTagRecorder();
+		disposableServer =
+				customizeServerOptions(httpServer, serverCtx, serverProtocols)
+						.metrics(true, () -> recorder)
+						.bindNow();
+
+		sendNonStandardMethods(customizeClientOptions(httpClient, clientCtx, clientProtocols));
+
+		awaitCondition(() -> recorder.hasRecorded(NON_STANDARD_METHODS.length));
+
+		assertThat(recorder.dataReceivedTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("UNKNOWN");
+		assertThat(recorder.dataSentTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("UNKNOWN");
+		assertThat(recorder.responseTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("UNKNOWN");
+	}
+
+	@ParameterizedTest
+	@MethodSource("httpCompatibleProtocols")
+	void testMethodTagValueFunctionCustomRecorder(HttpProtocol[] serverProtocols, HttpProtocol[] clientProtocols,
+			@Nullable ProtocolSslContextSpec serverCtx, @Nullable ProtocolSslContextSpec clientCtx) throws Exception {
+		ServerMethodTagRecorder recorder = new ServerMethodTagRecorder();
+		disposableServer =
+				customizeServerOptions(httpServer, serverCtx, serverProtocols)
+						.metrics(true, () -> recorder, Function.identity(), m -> "testMethodValueResolver")
+						.bindNow();
+
+		sendNonStandardMethods(customizeClientOptions(httpClient, clientCtx, clientProtocols));
+
+		awaitCondition(() -> recorder.hasRecorded(NON_STANDARD_METHODS.length));
+
+		assertThat(recorder.dataReceivedTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("testMethodValueResolver");
+		assertThat(recorder.dataSentTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("testMethodValueResolver");
+		assertThat(recorder.responseTimeMethods).hasSize(NON_STANDARD_METHODS.length).containsOnly("testMethodValueResolver");
+	}
+
+	private static void sendNonStandardMethods(HttpClient client) {
+		for (String method : NON_STANDARD_METHODS) {
+			client.request(HttpMethod.valueOf(method))
+			      .uri(NON_STANDARD_METHODS_URI)
+			      .responseContent()
+			      .aggregate()
+			      .asString()
+			      .as(StepVerifier::create)
+			      .expectNext("OK")
+			      .expectComplete()
+			      .verify(Duration.ofSeconds(30));
+		}
+	}
+
+	/**
+	 * The server records the metrics once the last response content is written, which may happen
+	 * after the client has received the response, so wait for the server side metrics to be recorded.
+	 */
+	private void awaitServerTimers(String[] timerTags1, String[] timerTags2) throws InterruptedException {
+		awaitCondition(() ->
+				timerCount(SERVER_RESPONSE_TIME, timerTags1) >= NON_STANDARD_METHODS.length &&
+				timerCount(SERVER_DATA_SENT_TIME, timerTags1) >= NON_STANDARD_METHODS.length &&
+				timerCount(SERVER_DATA_RECEIVED_TIME, timerTags2) >= NON_STANDARD_METHODS.length);
+	}
+
+	private long timerCount(String name, String[] tags) {
+		Timer timer = registry.find(name).tags(tags).timer();
+		return timer == null ? 0 : timer.count();
+	}
+
+	private static void awaitCondition(BooleanSupplier condition) throws InterruptedException {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+		while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+			Thread.sleep(10);
+		}
+	}
+
+	private void checkNoServerTimers(String tagKey, String tagValue) {
+		assertThat(registry.find(SERVER_RESPONSE_TIME).tag(tagKey, tagValue).timers()).isEmpty();
+		assertThat(registry.find(SERVER_DATA_SENT_TIME).tag(tagKey, tagValue).timers()).isEmpty();
+		assertThat(registry.find(SERVER_DATA_RECEIVED_TIME).tag(tagKey, tagValue).timers()).isEmpty();
 	}
 
 	@ParameterizedTest
@@ -887,6 +1033,9 @@ class HttpMetricsHandlerTests extends BaseHttpTest {
 
 	private static final String HTTP = "http";
 
+	private static final String NON_STANDARD_METHODS_URI = "/6";
+	private static final String[] NON_STANDARD_METHODS = new String[] {"ATTACK_1", "ATTACK_2", "ATTACK_3"};
+
 	private static final String SERVER_CONNECTIONS_ACTIVE = HTTP_SERVER_PREFIX + CONNECTIONS_ACTIVE;
 	private static final String SERVER_CONNECTIONS_TOTAL = HTTP_SERVER_PREFIX + CONNECTIONS_TOTAL;
 	private static final String SERVER_RESPONSE_TIME = HTTP_SERVER_PREFIX + RESPONSE_TIME;
@@ -1019,6 +1168,73 @@ class HttpMetricsHandlerTests extends BaseHttpTest {
 
 		@Override
 		public void recordTlsHandshakeTime(ContextView contextView, SocketAddress socketAddress, Duration duration, String s) {
+		}
+
+		@Override
+		public void recordResolveAddressTime(SocketAddress socketAddress, Duration duration, String s) {
+		}
+	}
+
+	/**
+	 * Server metrics recorder used to capture the method values propagated to the recorder.
+	 */
+	static final class ServerMethodTagRecorder implements HttpServerMetricsRecorder {
+
+		final ConcurrentLinkedQueue<String> dataReceivedTimeMethods = new ConcurrentLinkedQueue<>();
+		final ConcurrentLinkedQueue<String> dataSentTimeMethods = new ConcurrentLinkedQueue<>();
+		final ConcurrentLinkedQueue<String> responseTimeMethods = new ConcurrentLinkedQueue<>();
+
+		boolean hasRecorded(int expected) {
+			return dataReceivedTimeMethods.size() >= expected &&
+					dataSentTimeMethods.size() >= expected &&
+					responseTimeMethods.size() >= expected;
+		}
+
+		@Override
+		public void recordDataReceived(SocketAddress remoteAddress, String uri, long bytes) {
+		}
+
+		@Override
+		public void recordDataSent(SocketAddress remoteAddress, String uri, long bytes) {
+		}
+
+		@Override
+		public void incrementErrorsCount(SocketAddress remoteAddress, String uri) {
+		}
+
+		@Override
+		public void recordDataReceivedTime(String uri, String method, Duration time) {
+			dataReceivedTimeMethods.add(method);
+		}
+
+		@Override
+		public void recordDataSentTime(String uri, String method, String status, Duration time) {
+			dataSentTimeMethods.add(method);
+		}
+
+		@Override
+		public void recordResponseTime(String uri, String method, String status, Duration time) {
+			responseTimeMethods.add(method);
+		}
+
+		@Override
+		public void recordDataReceived(SocketAddress socketAddress, long l) {
+		}
+
+		@Override
+		public void recordDataSent(SocketAddress socketAddress, long l) {
+		}
+
+		@Override
+		public void incrementErrorsCount(SocketAddress socketAddress) {
+		}
+
+		@Override
+		public void recordTlsHandshakeTime(SocketAddress socketAddress, Duration duration, String s) {
+		}
+
+		@Override
+		public void recordConnectTime(SocketAddress socketAddress, Duration duration, String s) {
 		}
 
 		@Override

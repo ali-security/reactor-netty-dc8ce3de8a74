@@ -29,6 +29,9 @@ import reactor.netty.channel.ChannelOperations;
 import reactor.util.annotation.Nullable;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -47,9 +50,13 @@ abstract class AbstractHttpServerMetricsHandler extends ChannelDuplexHandler {
 	long dataSentTime;
 
 
+	final Function<String, String> methodTagValue;
 	final Function<String, String> uriTagValue;
 
-	protected AbstractHttpServerMetricsHandler(@Nullable Function<String, String> uriTagValue) {
+	protected AbstractHttpServerMetricsHandler(
+			@Nullable Function<String, String> methodTagValue,
+			@Nullable Function<String, String> uriTagValue) {
+		this.methodTagValue = methodTagValue == null ? DEFAULT_METHOD_TAG_VALUE : methodTagValue;
 		this.uriTagValue = uriTagValue;
 	}
 
@@ -58,6 +65,7 @@ abstract class AbstractHttpServerMetricsHandler extends ChannelDuplexHandler {
 		this.dataReceivedTime = copy.dataReceivedTime;
 		this.dataSent = copy.dataSent;
 		this.dataSentTime = copy.dataSentTime;
+		this.methodTagValue = copy.methodTagValue;
 		this.uriTagValue = copy.uriTagValue;
 	}
 
@@ -106,7 +114,7 @@ abstract class AbstractHttpServerMetricsHandler extends ChannelDuplexHandler {
 				if (channelOps instanceof HttpServerOperations) {
 					HttpServerOperations ops = (HttpServerOperations) channelOps;
 					recordWrite(ops, uriTagValue == null ? ops.path : uriTagValue.apply(ops.path),
-							ops.method().name(), ops.status().codeAsText().toString());
+							methodTagValue.apply(ops.method().name()), ops.status().codeAsText().toString());
 					if (!ops.isHttp2() && ops.hostAddress() != null) {
 						// This metric is not applicable for HTTP/2
 						// ops.hostAddress() == null when request decoding failed, in this case
@@ -148,7 +156,7 @@ abstract class AbstractHttpServerMetricsHandler extends ChannelDuplexHandler {
 			ChannelOperations<?, ?> channelOps = ChannelOperations.get(ctx.channel());
 			if (channelOps instanceof HttpServerOperations) {
 				HttpServerOperations ops = (HttpServerOperations) channelOps;
-				recordRead(ops, uriTagValue == null ? ops.path : uriTagValue.apply(ops.path), ops.method().name());
+				recordRead(ops, uriTagValue == null ? ops.path : uriTagValue.apply(ops.path), methodTagValue.apply(ops.method().name()));
 			}
 
 			dataReceived = 0;
@@ -205,4 +213,21 @@ abstract class AbstractHttpServerMetricsHandler extends ChannelDuplexHandler {
 	protected void recordInactiveConnection(HttpServerOperations ops) {
 		recorder().recordServerConnectionInactive(ops.hostAddress());
 	}
+
+	static final Set<String> STANDARD_METHODS;
+	static {
+		Set<String> standardMethods = new HashSet<>();
+		standardMethods.add("GET");
+		standardMethods.add("HEAD");
+		standardMethods.add("POST");
+		standardMethods.add("PUT");
+		standardMethods.add("PATCH");
+		standardMethods.add("DELETE");
+		standardMethods.add("OPTIONS");
+		standardMethods.add("TRACE");
+		standardMethods.add("CONNECT");
+		STANDARD_METHODS = Collections.unmodifiableSet(standardMethods);
+	}
+	static final String UNKNOWN_METHOD = "UNKNOWN";
+	static final Function<String, String> DEFAULT_METHOD_TAG_VALUE = m -> STANDARD_METHODS.contains(m) ? m : UNKNOWN_METHOD;
 }

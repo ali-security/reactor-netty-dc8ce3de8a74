@@ -29,9 +29,11 @@ final class ContextAwareHttpServerMetricsHandler extends AbstractHttpServerMetri
 
 	final ContextAwareHttpServerMetricsRecorder recorder;
 
-	ContextAwareHttpServerMetricsHandler(ContextAwareHttpServerMetricsRecorder recorder,
+	ContextAwareHttpServerMetricsHandler(
+			ContextAwareHttpServerMetricsRecorder recorder,
+			@Nullable Function<String, String> methodTagValue,
 			@Nullable Function<String, String> uriTagValue) {
-		super(uriTagValue);
+		super(methodTagValue, uriTagValue);
 		this.recorder = recorder;
 	}
 

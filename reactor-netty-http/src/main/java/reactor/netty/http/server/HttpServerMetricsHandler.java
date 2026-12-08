@@ -26,8 +26,11 @@ final class HttpServerMetricsHandler extends AbstractHttpServerMetricsHandler {
 
 	final HttpServerMetricsRecorder recorder;
 
-	HttpServerMetricsHandler(HttpServerMetricsRecorder recorder, @Nullable Function<String, String> uriTagValue) {
-		super(uriTagValue);
+	HttpServerMetricsHandler(
+			HttpServerMetricsRecorder recorder,
+			@Nullable Function<String, String> methodTagValue,
+			@Nullable Function<String, String> uriTagValue) {
+		super(methodTagValue, uriTagValue);
 		this.recorder = recorder;
 	}
 
