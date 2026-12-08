@@ -51,6 +51,7 @@ final class DefaultHttpServerRoutes implements HttpServerRoutes {
 	public HttpServerRoutes directory(String uri, Path directory,
 			@Nullable Function<HttpServerResponse, HttpServerResponse> interceptor) {
 		Objects.requireNonNull(directory, "directory");
+		Path absPath = directory.toAbsolutePath().normalize();
 		return route(HttpPredicate.prefix(uri), (req, resp) -> {
 
 			String prefix = URI.create(req.uri())
@@ -61,8 +62,8 @@ final class DefaultHttpServerRoutes implements HttpServerRoutes {
 				prefix = prefix.substring(1);
 			}
 
-			Path p = directory.resolve(prefix);
-			if (Files.isReadable(p)) {
+			Path p = absPath.resolve(prefix).toAbsolutePath().normalize();
+			if (Files.isReadable(p) && p.startsWith(absPath)) {
 
 				if (interceptor != null) {
 					return interceptor.apply(resp)

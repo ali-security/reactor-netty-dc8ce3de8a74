@@ -22,6 +22,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.URISyntaxException;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.cert.CertificateException;
@@ -405,6 +406,48 @@ class HttpServerTests extends BaseHttpTest {
 		assertThat(response0).isEqualTo(response5);
 
 		p.dispose();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"/test/../smallFile.txt",
+			"/test/./../smallFile.txt",
+			"/test/%2e%2e/smallFile.txt",
+			"/test/%2E%2E/smallFile.txt",
+			"/test/..%2fsmallFile.txt",
+			"/test/%2e%2e%2fsmallFile.txt"})
+	void directoryRouteDoesNotAllowPathTraversal(String uri) throws URISyntaxException {
+		Path resource = Paths.get(getClass().getResource("/public").toURI());
+		// The targeted file is readable and located just outside the served directory
+		assertThat(Files.isReadable(resource.resolve("../smallFile.txt"))).isTrue();
+
+		disposableServer = createServer()
+		                             .route(routes -> routes.directory("/test", resource))
+		                             .bindNow();
+
+		HttpClient client = createClient(disposableServer.port());
+
+		Tuple2<Integer, String> inside =
+				client.get()
+				      .uri("/test/index.html")
+				      .responseSingle((res, buf) -> Mono.zip(Mono.just(res.status().code()),
+				                                             buf.asString().defaultIfEmpty("")))
+				      .block(Duration.ofSeconds(30));
+
+		assertThat(inside).isNotNull();
+		assertThat(inside.getT1()).isEqualTo(200);
+		assertThat(inside.getT2()).isNotEmpty();
+
+		Tuple2<Integer, String> outside =
+				client.get()
+				      .uri(uri)
+				      .responseSingle((res, buf) -> Mono.zip(Mono.just(res.status().code()),
+				                                             buf.asString().defaultIfEmpty("")))
+				      .block(Duration.ofSeconds(30));
+
+		assertThat(outside).isNotNull();
+		assertThat(outside.getT1()).isEqualTo(404);
+		assertThat(outside.getT2()).doesNotContain("End of File");
 	}
 
 	@Test
