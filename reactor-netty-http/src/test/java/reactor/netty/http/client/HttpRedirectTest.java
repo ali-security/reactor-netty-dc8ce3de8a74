@@ -28,13 +28,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLException;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.ssl.OptionalSslHandler;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
@@ -981,5 +986,89 @@ class HttpRedirectTest extends BaseHttpTest {
 		assertThat(handler.toURI.toExternalForm()).isEqualTo("http://localhost:9090/step2");
 		assertThat(handler.fromURI).isSameAs(original);
 		assertThat(handler.toURI).isNotEqualTo(handler.fromURI);
+	}
+
+	/**
+	 * CVE-2026-41715: a redirect from {@code https} to {@code http} on the same host and port
+	 * must not send {@code Authorization}, {@code Cookie} and {@code Proxy-Authorization}
+	 * in clear text. The original request URI and the redirect URI have the same remote address,
+	 * so comparing only the remote addresses does not detect that the redirect downgrades
+	 * the connection security.
+	 */
+	@Test
+	void testHttpsToHttpRedirectSameHostAndPortRemovesCredentials() throws SSLException {
+		doTestHttpsToHttpRedirectSameHostAndPortRemovesCredentials(false);
+	}
+
+	@Test
+	void testHttpsToHttpRedirectSameHostAndPortRemovesCredentialsRedirectSendHandler() throws SSLException {
+		doTestHttpsToHttpRedirectSameHostAndPortRemovesCredentials(true);
+	}
+
+	private void doTestHttpsToHttpRedirectSameHostAndPortRemovesCredentials(boolean redirectSendHandler)
+			throws SSLException {
+		SslContext serverSslContext = SslContextBuilder.forServer(ssc.certificate(), ssc.privateKey()).build();
+		List<String> received = new CopyOnWriteArrayList<>();
+		disposableServer =
+				createServer()
+				        // accept both TLS and clear text connections on the same port
+				        .doOnChannelInit((observer, channel, remoteAddress) ->
+				                channel.pipeline().addFirst(new OptionalSslHandler(serverSslContext)))
+				        .handle((req, res) -> {
+				            HttpHeaders headers = req.requestHeaders();
+				            received.add(req.scheme() + " " + req.uri() +
+				                    " authorization=" + headers.get(HttpHeaderNames.AUTHORIZATION) +
+				                    " cookie=" + headers.get(HttpHeaderNames.COOKIE) +
+				                    " proxy-authorization=" + headers.get(HttpHeaderNames.PROXY_AUTHORIZATION));
+				            if (req.uri().startsWith("/login")) {
+				                return req.receive()
+				                          .then(res.sendRedirect("http://localhost:" + disposableServer.port() + "/plain"));
+				            }
+				            return req.receive()
+				                      .then(res.sendString(Mono.just("testHttpsToHttpRedirectSameHostAndPortRemovesCredentials"))
+				                               .then());
+				        })
+				        .bindNow();
+
+		Http11SslContextSpec clientSslContextSpec =
+				Http11SslContextSpec.forClient()
+				                    .configure(builder -> builder.trustManager(InsecureTrustManagerFactory.INSTANCE));
+		HttpClient client =
+				createClient(disposableServer.port())
+				        .secure(spec -> spec.sslContext(clientSslContextSpec))
+				        .followRedirect(true)
+				        .headers(h -> h.set(HttpHeaderNames.AUTHORIZATION, "Basic dXNlcjpwYXNzd29yZA==")
+				                       .set(HttpHeaderNames.COOKIE, "session=secret")
+				                       .set(HttpHeaderNames.PROXY_AUTHORIZATION, "Basic cHJveHk6c2VjcmV0"));
+		String uri = "https://localhost:" + disposableServer.port() + "/login";
+
+		Mono<String> response;
+		if (redirectSendHandler) {
+			response =
+					client.post()
+					      .uri(uri)
+					      .send((HttpClient.RedirectSendHandler) (req, out) -> out.sendString(Mono.just("body")))
+					      .responseContent()
+					      .aggregate()
+					      .asString();
+		}
+		else {
+			response =
+					client.get()
+					      .uri(uri)
+					      .responseContent()
+					      .aggregate()
+					      .asString();
+		}
+
+		response.as(StepVerifier::create)
+		        .expectNext("testHttpsToHttpRedirectSameHostAndPortRemovesCredentials")
+		        .expectComplete()
+		        .verify(Duration.ofSeconds(30));
+
+		assertThat(received).containsExactly(
+				"https /login authorization=Basic dXNlcjpwYXNzd29yZA== cookie=session=secret " +
+						"proxy-authorization=Basic cHJveHk6c2VjcmV0",
+				"http /plain authorization=null cookie=null proxy-authorization=null");
 	}
 }
