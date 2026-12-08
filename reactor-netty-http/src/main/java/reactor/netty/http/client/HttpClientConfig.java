@@ -618,7 +618,7 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 			@Nullable Function<String, String> uriTagValue) {
 		Http2StreamChannelBootstrap bootstrap = new Http2StreamChannelBootstrap(channel);
 		bootstrap.option(ChannelOption.AUTO_READ, false);
-		bootstrap.handler(new H2Codec(owner, observer, opsFactory, acceptGzip, metricsRecorder, uriTagValue));
+		bootstrap.handler(new H2Codec(owner, observer, opsFactory, acceptGzip, false, metricsRecorder, uriTagValue));
 		return bootstrap.open();
 	}
 
@@ -688,12 +688,12 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 			if (responseTimeoutHandler != null) {
 				pipeline.remove(NettyPipeline.ResponseTimeoutHandler);
 				http2MultiplexHandler = new Http2MultiplexHandler(new H2Codec(opsFactory, acceptGzip),
-						new H2Codec(owner, obs, opsFactory, acceptGzip, metricsRecorder,
+						new H2Codec(owner, obs, opsFactory, acceptGzip, true, metricsRecorder,
 								responseTimeoutHandler.getReaderIdleTimeInMillis(), uriTagValue));
 			}
 			else {
 				http2MultiplexHandler = new Http2MultiplexHandler(new H2Codec(opsFactory, acceptGzip),
-						new H2Codec(owner, obs, opsFactory, acceptGzip, metricsRecorder, uriTagValue));
+						new H2Codec(owner, obs, opsFactory, acceptGzip, true, metricsRecorder, uriTagValue));
 			}
 			pipeline.addAfter(ctx.name(), NettyPipeline.HttpCodec, http2FrameCodec)
 			        .addAfter(NettyPipeline.HttpCodec, NettyPipeline.H2MultiplexHandler, http2MultiplexHandler);
@@ -707,6 +707,7 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 
 	static final class H2Codec extends ChannelInitializer<Channel> {
 		final boolean acceptGzip;
+		final boolean copyState;
 		final ChannelMetricsRecorder metricsRecorder;
 		final ConnectionObserver observer;
 		final ChannelOperations.OnSetup opsFactory;
@@ -717,13 +718,13 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 		H2Codec(boolean acceptGzip) {
 			// Handle inbound streams (server pushes)
 			// TODO this is not supported
-			this(null, null, null, acceptGzip, null, -1, null);
+			this(null, null, null, acceptGzip, false, null, -1, null);
 		}
 
 		H2Codec(@Nullable ChannelOperations.OnSetup opsFactory, boolean acceptGzip) {
 			// Handle inbound streams (server pushes)
 			// TODO this is not supported
-			this(null, null, opsFactory, acceptGzip, null, -1, null);
+			this(null, null, opsFactory, acceptGzip, false, null, -1, null);
 		}
 
 		H2Codec(
@@ -731,10 +732,11 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 				@Nullable ConnectionObserver observer,
 				@Nullable ChannelOperations.OnSetup opsFactory,
 				boolean acceptGzip,
+				boolean copyState,
 				@Nullable ChannelMetricsRecorder metricsRecorder,
 				@Nullable Function<String, String> uriTagValue) {
 			// Handle outbound and upgrade streams
-			this(owner, observer, opsFactory, acceptGzip, metricsRecorder, -1, uriTagValue);
+			this(owner, observer, opsFactory, acceptGzip, copyState, metricsRecorder, -1, uriTagValue);
 		}
 
 		H2Codec(
@@ -742,11 +744,13 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 				@Nullable ConnectionObserver observer,
 				@Nullable ChannelOperations.OnSetup opsFactory,
 				boolean acceptGzip,
+				boolean copyState,
 				@Nullable ChannelMetricsRecorder metricsRecorder,
 				long responseTimeoutMillis,
 				@Nullable Function<String, String> uriTagValue) {
 			// Handle outbound and upgrade streams
 			this.acceptGzip = acceptGzip;
+			this.copyState = copyState;
 			this.metricsRecorder = metricsRecorder;
 			this.observer = observer;
 			this.opsFactory = opsFactory;
@@ -770,7 +774,7 @@ public final class HttpClientConfig extends ClientTransportConfig<HttpClientConf
 		void addStreamHandlers(Channel ch, ConnectionObserver obs, ChannelOperations.OnSetup opsFactory) {
 			ChannelPipeline pipeline = ch.pipeline();
 			pipeline.addLast(NettyPipeline.H2ToHttp11Codec, new Http2StreamFrameToHttpObjectCodec(false))
-			        .addLast(NettyPipeline.HttpTrafficHandler, new Http2StreamBridgeClientHandler(obs, opsFactory));
+			        .addLast(NettyPipeline.HttpTrafficHandler, new Http2StreamBridgeClientHandler(obs, opsFactory, copyState));
 
 			if (acceptGzip) {
 				pipeline.addLast(NettyPipeline.HttpDecompressor, new HttpContentDecompressor());

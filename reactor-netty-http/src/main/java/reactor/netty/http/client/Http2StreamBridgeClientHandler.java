@@ -37,10 +37,12 @@ import static reactor.netty.ReactorNetty.format;
  */
 final class Http2StreamBridgeClientHandler extends ChannelDuplexHandler {
 
+	final boolean copyState;
 	final ConnectionObserver observer;
 	final ChannelOperations.OnSetup opsFactory;
 
-	Http2StreamBridgeClientHandler(ConnectionObserver listener, ChannelOperations.OnSetup opsFactory) {
+	Http2StreamBridgeClientHandler(ConnectionObserver listener, ChannelOperations.OnSetup opsFactory, boolean copyState) {
+		this.copyState = copyState;
 		this.observer = listener;
 		this.opsFactory = opsFactory;
 	}
@@ -59,6 +61,9 @@ final class Http2StreamBridgeClientHandler extends ChannelDuplexHandler {
 		ChannelOperations<?, ?> ops = opsFactory.create(Connection.from(ctx.channel()), observer, null);
 		if (ops != null) {
 			ops.bind();
+			if (copyState && ops instanceof HttpClientOperations) {
+				HttpClientOperations.copyState(((HttpClientOperations) ops));
+			}
 		}
 	}
 

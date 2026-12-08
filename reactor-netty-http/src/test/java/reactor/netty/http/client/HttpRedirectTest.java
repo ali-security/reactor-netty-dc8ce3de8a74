@@ -22,12 +22,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.HttpContent;
@@ -46,6 +48,7 @@ import reactor.netty.BaseHttpTest;
 import reactor.netty.Connection;
 import reactor.netty.DisposableServer;
 import reactor.netty.SocketUtils;
+import reactor.netty.channel.AbortedException;
 import reactor.netty.http.Http11SslContextSpec;
 import reactor.netty.http.Http2SslContextSpec;
 import reactor.netty.http.HttpProtocol;
@@ -784,5 +787,199 @@ class HttpRedirectTest extends BaseHttpTest {
 		assertThat(response).isNotNull();
 		assertThat(response.getT2()).isEqualTo(200);
 		assertThat(response.getT1()).isEqualTo("OK");
+	}
+
+	/**
+	 * CVE-2025-22227: credentials configured for the original request must not reach another
+	 * host on any hop of a redirect chain. The chain is origin -> target/step1 -> target/step2.
+	 * The second hop stays on the target host, so comparing it with the previous hop
+	 * (target vs. target) would not remove {@code Authorization}/{@code Cookie}; the comparison
+	 * must be with the original request URI.
+	 */
+	@Test
+	void testChainedRedirectsDoNotLeakCredentialsToAnotherHost() {
+		List<String> targetAuthorization = new CopyOnWriteArrayList<>();
+		List<String> targetCookie = new CopyOnWriteArrayList<>();
+		DisposableServer target =
+				createServer()
+				        .route(r -> r.get("/step1", (req, res) -> {
+				                        targetAuthorization.add("step1=" + req.requestHeaders().get(HttpHeaderNames.AUTHORIZATION));
+				                        targetCookie.add("step1=" + req.requestHeaders().get(HttpHeaderNames.COOKIE));
+				                        return res.sendRedirect("/step2");
+				                    })
+				                    .get("/step2", (req, res) -> {
+				                        targetAuthorization.add("step2=" + req.requestHeaders().get(HttpHeaderNames.AUTHORIZATION));
+				                        targetCookie.add("step2=" + req.requestHeaders().get(HttpHeaderNames.COOKIE));
+				                        return res.sendString(Mono.just("testChainedRedirectsDoNotLeakCredentialsToAnotherHost"));
+				                    }))
+				        .bindNow();
+		try {
+			disposableServer =
+					createServer()
+					        .route(r -> r.get("/login", (req, res) ->
+					                res.sendRedirect("http://localhost:" + target.port() + "/step1")))
+					        .bindNow();
+
+			createClient(disposableServer.port())
+			        .followRedirect(true)
+			        .headers(h -> h.set(HttpHeaderNames.AUTHORIZATION, "Basic dXNlcjpwYXNzd29yZA==")
+			                       .set(HttpHeaderNames.COOKIE, "session=secret"))
+			        .get()
+			        .uri("/login")
+			        .responseContent()
+			        .aggregate()
+			        .asString()
+			        .as(StepVerifier::create)
+			        .expectNext("testChainedRedirectsDoNotLeakCredentialsToAnotherHost")
+			        .expectComplete()
+			        .verify(Duration.ofSeconds(30));
+
+			assertThat(targetAuthorization).containsExactly("step1=null", "step2=null");
+			assertThat(targetCookie).containsExactly("step1=null", "step2=null");
+		}
+		finally {
+			target.disposeNow();
+		}
+	}
+
+	/**
+	 * When the connection is successfully upgraded from {@code HTTP/1.1} to {@code HTTP/2} (h2c),
+	 * the {@code HTTP/2} stream that carries the original exchange must inherit the
+	 * request state (headers/body sent) from the {@code HTTP/1.1} connection.
+	 * <p>When it does not, the client considers the request as never sent. A subsequent
+	 * connection error is then classified as retryable, and the retry is issued against the
+	 * current redirect target with {@code fromURI} equal to {@code toURI}, so the redirect
+	 * request consumer that removes {@code Authorization}, {@code Cookie} and
+	 * {@code Proxy-Authorization} is not applied and the credentials configured for the
+	 * original request are sent to the redirect target.
+	 */
+	@Test
+	void testHttp2CleartextUpgradeStreamInheritsRequestState() {
+		disposableServer =
+				createServer()
+				        .protocol(HttpProtocol.H2C, HttpProtocol.HTTP11)
+				        .handle((req, res) -> res.sendString(Mono.just("testHttp2CleartextUpgradeStreamInheritsRequestState")))
+				        .bindNow();
+
+		AtomicBoolean upgradeStream = new AtomicBoolean();
+		AtomicBoolean requestSent = new AtomicBoolean();
+		ConnectionProvider provider =
+				ConnectionProvider.create("testHttp2CleartextUpgradeStreamInheritsRequestState", 1);
+		try {
+			createClient(provider, disposableServer.port())
+			        .protocol(HttpProtocol.H2C, HttpProtocol.HTTP11)
+			        .followRedirect(true)
+			        .headers(h -> h.set(HttpHeaderNames.AUTHORIZATION, "Basic dXNlcjpwYXNzd29yZA=="))
+			        .doOnResponse((res, conn) -> {
+			            HttpClientOperations ops = (HttpClientOperations) conn;
+			            upgradeStream.set(ops.channel().parent() != null);
+			            requestSent.set(ops.hasSentHeaders());
+			        })
+			        .get()
+			        .uri("/")
+			        .responseContent()
+			        .aggregate()
+			        .asString()
+			        .as(StepVerifier::create)
+			        .expectNext("testHttp2CleartextUpgradeStreamInheritsRequestState")
+			        .expectComplete()
+			        .verify(Duration.ofSeconds(30));
+		}
+		finally {
+			provider.disposeLater()
+			        .block(Duration.ofSeconds(30));
+		}
+
+		assertThat(upgradeStream).as("the exchange is carried by the HTTP/2 upgrade stream").isTrue();
+		assertThat(requestSent).as("the HTTP/2 upgrade stream inherits the request state").isTrue();
+	}
+
+	/**
+	 * When the exchange carried by the {@code HTTP/2} upgrade stream is aborted before any
+	 * response is received, the client must report that the request was already sent
+	 * ({@link PrematureCloseException}) instead of reporting that it was never sent
+	 * ({@code AbortedException.beforeSend()}). The latter is classified as a connection reset,
+	 * which makes the client resend the original request, credentials included, to the current
+	 * redirect target.
+	 */
+	@Test
+	void testHttp2CleartextUpgradeAbortedRequestIsNotResent() {
+		AtomicInteger serverRequests = new AtomicInteger();
+		List<String> credentialsReceived = new CopyOnWriteArrayList<>();
+		disposableServer =
+				createServer()
+				        .protocol(HttpProtocol.H2C, HttpProtocol.HTTP11)
+				        .handle((req, res) -> {
+				            serverRequests.incrementAndGet();
+				            credentialsReceived.add(String.valueOf(req.requestHeaders().get(HttpHeaderNames.AUTHORIZATION)));
+				            return Mono.<Void>never()
+				                       .doOnSubscribe(s -> res.withConnection(conn -> {
+				                           Channel channel = conn.channel();
+				                           Channel parent = channel.parent();
+				                           (parent != null ? parent : channel).close();
+				                       }));
+				        })
+				        .bindNow();
+
+		ConnectionProvider provider =
+				ConnectionProvider.create("testHttp2CleartextUpgradeAbortedRequestIsNotResent", 1);
+		try {
+			createClient(provider, disposableServer.port())
+			        .protocol(HttpProtocol.H2C, HttpProtocol.HTTP11)
+			        .followRedirect(true)
+			        .headers(h -> h.set(HttpHeaderNames.AUTHORIZATION, "Basic dXNlcjpwYXNzd29yZA=="))
+			        .get()
+			        .uri("/")
+			        .responseContent()
+			        .aggregate()
+			        .asString()
+			        .as(StepVerifier::create)
+			        .expectErrorSatisfies(t -> assertThat(t).isInstanceOf(PrematureCloseException.class))
+			        .verify(Duration.ofSeconds(30));
+		}
+		finally {
+			provider.disposeLater()
+			        .block(Duration.ofSeconds(30));
+		}
+
+		assertThat(serverRequests).hasValue(1);
+		assertThat(credentialsReceived).containsExactly("Basic dXNlcjpwYXNzd29yZA==");
+	}
+
+	/**
+	 * CVE-2025-22227: the decision whether to remove {@code Authorization}, {@code Cookie},
+	 * {@code Proxy-Authorization} and {@code Expect} is taken by comparing the current request
+	 * URI with the original request URI. Neither a further redirect on the same host nor a
+	 * retry of the current redirect target may replace the original request URI.
+	 */
+	@Test
+	void testRedirectAndRetryKeepOriginalRequestUri() {
+		HttpClientConfig config =
+				((HttpClientFinalizer) HttpClient.create()
+				                                 .headers(h -> h.set(HttpHeaderNames.AUTHORIZATION, "Basic dXNlcjpwYXNzd29yZA=="))
+				                                 .get()
+				                                 .uri("http://localhost:8080/login"))
+				        .configuration();
+
+		HttpClientConnect.HttpClientHandler handler = new HttpClientConnect.HttpClientHandler(config);
+		UriEndpoint original = handler.toURI;
+		assertThat(handler.fromURI).isSameAs(original);
+
+		// origin -> target/step1
+		handler.redirect("http://localhost:9090/step1");
+		assertThat(handler.fromURI).isSameAs(original);
+		assertThat(handler.toURI).isNotEqualTo(handler.fromURI);
+
+		// target/step1 -> target/step2
+		handler.redirect("/step2");
+		assertThat(handler.toURI.toExternalForm()).isEqualTo("http://localhost:9090/step2");
+		assertThat(handler.fromURI).isSameAs(original);
+		assertThat(handler.toURI).isNotEqualTo(handler.fromURI);
+
+		// retry of target/step2
+		assertThat(handler.test(AbortedException.beforeSend())).isTrue();
+		assertThat(handler.toURI.toExternalForm()).isEqualTo("http://localhost:9090/step2");
+		assertThat(handler.fromURI).isSameAs(original);
+		assertThat(handler.toURI).isNotEqualTo(handler.fromURI);
 	}
 }

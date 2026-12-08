@@ -92,6 +92,15 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 		return statusAndHeadersSent != READY;
 	}
 
+	/**
+	 * Has Body been sent
+	 *
+	 * @return true if body has been sent
+	 */
+	protected final boolean hasSentBody() {
+		return statusAndHeadersSent == BODY_SENT;
+	}
+
 	@Override
 	public boolean isWebsocket() {
 		return false;
