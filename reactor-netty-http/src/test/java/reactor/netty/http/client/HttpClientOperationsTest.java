@@ -15,14 +15,20 @@
  */
 package reactor.netty.http.client;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.cookie.ClientCookieDecoder;
@@ -30,8 +36,10 @@ import io.netty.handler.codec.http.cookie.ClientCookieEncoder;
 import io.netty.handler.codec.json.JsonObjectDecoder;
 import io.netty.util.CharsetUtil;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import reactor.netty.ConnectionObserver;
 import reactor.netty.NettyPipeline;
+import reactor.netty.http.logging.ReactorNettyHttpMessageLogFactory;
 
 import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,7 +54,7 @@ class HttpClientOperationsTest {
 		ByteBuf buf = Unpooled.copiedBuffer("{\"foo\":1}", CharsetUtil.UTF_8);
 		EmbeddedChannel channel = new EmbeddedChannel();
 		new HttpClientOperations(() -> channel, ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT)
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE)
 				.addHandler(new JsonObjectDecoder());
 		channel.writeInbound(new DefaultLastHttpContent(buf));
 
@@ -69,7 +77,7 @@ class HttpClientOperationsTest {
 		ByteBuf buf = Unpooled.copiedBuffer("{\"foo\":1}", CharsetUtil.UTF_8);
 		EmbeddedChannel channel = new EmbeddedChannel();
 		new HttpClientOperations(() -> channel, ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT)
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE)
 				.addHandler("json", new JsonObjectDecoder());
 		channel.writeInbound(new DefaultLastHttpContent(buf));
 
@@ -92,7 +100,7 @@ class HttpClientOperationsTest {
 		ByteBuf buf = Unpooled.copiedBuffer("{\"foo\":1}", CharsetUtil.UTF_8);
 		EmbeddedChannel channel = new EmbeddedChannel();
 		new HttpClientOperations(() -> channel, ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT)
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE)
 				.addHandler(new JsonObjectDecoder());
 		channel.writeInbound(new DefaultLastHttpContent(buf));
 
@@ -115,7 +123,7 @@ class HttpClientOperationsTest {
 		ByteBuf buf = Unpooled.copiedBuffer("{\"foo\":1}", CharsetUtil.UTF_8);
 		EmbeddedChannel channel = new EmbeddedChannel();
 		new HttpClientOperations(() -> channel, ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT)
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE)
 				.addHandler("json", new JsonObjectDecoder());
 		channel.writeInbound(new DefaultLastHttpContent(buf));
 
@@ -141,7 +149,7 @@ class HttpClientOperationsTest {
 
 		HttpClientOperations ops1 = new HttpClientOperations(() -> channel,
 				ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT);
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE);
 		ops1.followRedirectPredicate((req, res) -> true);
 		ops1.started = true;
 		ops1.retrying = true;
@@ -167,11 +175,46 @@ class HttpClientOperationsTest {
 		doTestStatus(new HttpResponseStatus(200, "Some custom reason phrase for 200 status code"));
 	}
 
+	@Test
+	void testRedirectLocationIsNotLoggedWithSensitiveData() {
+		EmbeddedChannel channel = new EmbeddedChannel();
+		HttpClientOperations ops = new HttpClientOperations(() -> channel,
+				ConnectionObserver.emptyListener(),
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE);
+		ops.followRedirectPredicate((req, res) -> true);
+
+		HttpResponse response = new DefaultHttpResponse(HTTP_1_1, HttpResponseStatus.FOUND);
+		response.headers()
+		        .set(HttpHeaderNames.LOCATION, "/redirect?token=secret-location")
+		        .set(HttpHeaderNames.SET_COOKIE, "session=secret-cookie");
+
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		Logger logger = (Logger) LoggerFactory.getLogger(HttpClientOperations.class);
+		Level level = logger.getLevel();
+		try {
+			logger.setLevel(Level.DEBUG);
+			logger.addAppender(appender);
+
+			assertThat(ops.notRedirected(response)).isFalse();
+			assertThat(ops.redirecting).isNotNull();
+			assertThat(appender.list)
+					.extracting(ILoggingEvent::getFormattedMessage)
+					.anyMatch(message -> message.contains("Received redirect location"))
+					.noneMatch(message -> message.contains("secret"));
+		}
+		finally {
+			logger.detachAppender(appender);
+			logger.setLevel(level);
+			appender.stop();
+		}
+	}
+
 	private void doTestStatus(HttpResponseStatus status) {
 		EmbeddedChannel channel = new EmbeddedChannel();
 		HttpClientOperations ops = new HttpClientOperations(() -> channel,
 				ConnectionObserver.emptyListener(),
-				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT);
+				ClientCookieEncoder.STRICT, ClientCookieDecoder.STRICT, ReactorNettyHttpMessageLogFactory.INSTANCE);
 		ops.setNettyResponse(new DefaultFullHttpResponse(HTTP_1_1, status, Unpooled.EMPTY_BUFFER));
 		assertThat(ops.status().reasonPhrase()).isEqualTo(status.reasonPhrase());
 	}

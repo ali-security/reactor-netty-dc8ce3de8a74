@@ -47,6 +47,10 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufHolder;
@@ -63,6 +67,7 @@ import io.netty.handler.codec.LineBasedFrameDecoder;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpClientCodec;
 import io.netty.handler.codec.http.HttpContentDecompressor;
@@ -97,6 +102,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.reactivestreams.Publisher;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
@@ -116,6 +122,7 @@ import reactor.netty.http.HttpProtocol;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.http.client.HttpClientRequest;
 import reactor.netty.http.client.PrematureCloseException;
+import reactor.netty.http.logging.ReactorNettyHttpMessageLogFactory;
 import reactor.netty.resources.ConnectionProvider;
 import reactor.netty.resources.LoopResources;
 import reactor.netty.tcp.SslProvider;
@@ -1953,6 +1960,7 @@ class HttpServerTests extends BaseHttpTest {
 				ServerCookieDecoder.STRICT,
 				ServerCookieEncoder.STRICT,
 				DEFAULT_FORM_DECODER_SPEC,
+				ReactorNettyHttpMessageLogFactory.INSTANCE,
 				null,
 				false);
 		ops.status(status);
@@ -1960,6 +1968,63 @@ class HttpServerTests extends BaseHttpTest {
 		assertThat(((FullHttpResponse) response).status().reasonPhrase()).isEqualTo(status.reasonPhrase());
 		// "FutureReturnValueIgnored" is suppressed deliberately
 		channel.close();
+	}
+
+	@Test
+	@SuppressWarnings("FutureReturnValueIgnored")
+	void testDroppedHttpMessageIsNotLoggedWithSensitiveData() {
+		EmbeddedChannel channel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+		FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
+				"/test?token=secret-query", Unpooled.copiedBuffer("body", Charset.defaultCharset()));
+		request.headers()
+		       .set(HttpHeaderNames.AUTHORIZATION, "Bearer secret-authorization")
+		       .set(HttpHeaderNames.COOKIE, "session=secret-cookie");
+		HttpServerOperations ops = new HttpServerOperations(
+				Connection.from(channel),
+				ConnectionObserver.emptyListener(),
+				request,
+				null,
+				null,
+				ServerCookieDecoder.STRICT,
+				ServerCookieEncoder.STRICT,
+				DEFAULT_FORM_DECODER_SPEC,
+				ReactorNettyHttpMessageLogFactory.INSTANCE,
+				null,
+				false);
+
+		// The inbound is not expected anymore, the incoming message will be dropped
+		ops.discard();
+		assertThat(ops.isInboundCancelled()).isTrue();
+
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		Logger opsLogger = (Logger) LoggerFactory.getLogger("reactor.netty.http.HttpOperations");
+		Logger receiveLogger = (Logger) LoggerFactory.getLogger("reactor.netty.channel.FluxReceive");
+		Level opsLevel = opsLogger.getLevel();
+		Level receiveLevel = receiveLogger.getLevel();
+		try {
+			opsLogger.setLevel(Level.DEBUG);
+			receiveLogger.setLevel(Level.DEBUG);
+			opsLogger.addAppender(appender);
+			receiveLogger.addAppender(appender);
+
+			ops.onInboundNext(channel.pipeline().firstContext(), request);
+
+			assertThat(request.refCnt()).isEqualTo(0);
+			assertThat(appender.list)
+					.extracting(ILoggingEvent::getFormattedMessage)
+					.anyMatch(message -> message.contains("dropping frame"))
+					.noneMatch(message -> message.contains("secret"));
+		}
+		finally {
+			opsLogger.detachAppender(appender);
+			receiveLogger.detachAppender(appender);
+			opsLogger.setLevel(opsLevel);
+			receiveLogger.setLevel(receiveLevel);
+			appender.stop();
+			// "FutureReturnValueIgnored" is suppressed deliberately
+			channel.close();
+		}
 	}
 
 	@Test
@@ -2860,6 +2925,7 @@ class HttpServerTests extends BaseHttpTest {
 				ServerCookieDecoder.STRICT,
 				ServerCookieEncoder.STRICT,
 				DEFAULT_FORM_DECODER_SPEC,
+				ReactorNettyHttpMessageLogFactory.INSTANCE,
 				null,
 				false);
 		assertThat(ops.isFormUrlencoded()).isEqualTo(expectation);

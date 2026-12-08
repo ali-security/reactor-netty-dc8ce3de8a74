@@ -31,6 +31,7 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufHolder;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandler;
 import io.netty.channel.CombinedChannelDuplexHandler;
 import io.netty.handler.codec.ByteToMessageCodec;
@@ -38,6 +39,7 @@ import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.codec.http.FullHttpMessage;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMessage;
+import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.ReferenceCountUtil;
@@ -52,12 +54,14 @@ import reactor.netty.NettyPipeline;
 import reactor.netty.ReactorNetty;
 import reactor.netty.channel.AbortedException;
 import reactor.netty.channel.ChannelOperations;
+import reactor.netty.http.logging.HttpMessageArgProviderFactory;
+import reactor.netty.http.logging.HttpMessageLogFactory;
+import reactor.netty.http.logging.ReactorNettyHttpMessageLogFactory;
 import reactor.util.Logger;
 import reactor.util.Loggers;
 import reactor.util.annotation.Nullable;
 
 import static reactor.netty.ReactorNetty.format;
-import static reactor.netty.ReactorNetty.toPrettyHexDump;
 
 /**
  * An HTTP ready {@link ChannelOperations} with state management for status and headers
@@ -74,13 +78,21 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 	static final int HEADERS_SENT = 1;
 	static final int BODY_SENT    = 2;
 
+	final HttpMessageLogFactory httpMessageLogFactory;
+
 	protected HttpOperations(HttpOperations<INBOUND, OUTBOUND> replaced) {
 		super(replaced);
+		this.httpMessageLogFactory = replaced.httpMessageLogFactory;
 		this.statusAndHeadersSent = replaced.statusAndHeadersSent;
 	}
 
 	protected HttpOperations(Connection connection, ConnectionObserver listener) {
+		this(connection, listener, ReactorNettyHttpMessageLogFactory.INSTANCE);
+	}
+
+	protected HttpOperations(Connection connection, ConnectionObserver listener, HttpMessageLogFactory httpMessageLogFactory) {
 		super(connection, listener);
+		this.httpMessageLogFactory = httpMessageLogFactory;
 	}
 
 	/**
@@ -129,8 +141,10 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 								return Mono.error(e);
 							}
 							if (HttpUtil.getContentLength(outboundHttpMessage(), -1) == 0) {
-								log.debug(format(channel(), "Dropped HTTP content, " +
-										"since response has Content-Length: 0 {}"), toPrettyHexDump(msg));
+								if (log.isDebugEnabled()) {
+									log.debug(format(channel(), "Dropped HTTP content, " +
+											"since response has Content-Length: 0 {}"), msg);
+								}
 								msg.release();
 								return FutureMono.from(channel().writeAndFlush(newFullBodyMessage(Unpooled.EMPTY_BUFFER)));
 							}
@@ -163,8 +177,10 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 					throw e;
 				}
 				if (HttpUtil.getContentLength(outboundHttpMessage(), -1) == 0) {
-					log.debug(format(channel(), "Dropped HTTP content, " +
-							"since response has Content-Length: 0 {}"), toPrettyHexDump(b));
+					if (log.isDebugEnabled()) {
+						log.debug(format(channel(), "Dropped HTTP content, " +
+								"since response has Content-Length: 0 {}"), b);
+					}
 					b.release();
 					return channel().writeAndFlush(newFullBodyMessage(Unpooled.EMPTY_BUFFER));
 				}
@@ -220,6 +236,36 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 		});
 	}
 
+	/**
+	 * Transforms the object to a string for debug logs.
+	 *
+	 * @param o the object to be transformed
+	 * @return the string to be logged
+	 */
+	protected String asDebugLogMessage(Object o) {
+		return o instanceof HttpObject ?
+				httpMessageLogFactory.debug(HttpMessageArgProviderFactory.create(o)) :
+				o.toString();
+	}
+
+	@Override
+	protected void onInboundNext(ChannelHandlerContext ctx, Object msg) {
+		if (msg instanceof HttpObject && (isInboundCancelled() || isInboundDisposed())) {
+			// The inbound will drop this message anyway, log it sanitized instead of
+			// letting the generic inbound log the raw message (headers included)
+			if (log.isDebugEnabled()) {
+				log.debug(format(channel(), "{}: dropping frame {}"), this, asDebugLogMessage(msg));
+			}
+			ReferenceCountUtil.release(msg);
+			return;
+		}
+		super.onInboundNext(ctx, msg);
+	}
+
+	protected HttpMessageLogFactory httpMessageLogFactory() {
+		return httpMessageLogFactory;
+	}
+
 	protected abstract void beforeMarkSentHeaders();
 
 	protected abstract void afterMarkSentHeaders();
@@ -254,10 +300,10 @@ public abstract class HttpOperations<INBOUND extends NettyInbound, OUTBOUND exte
 	@Override
 	public String toString() {
 		if (isWebsocket()) {
-			return "ws{uri=" + uri() + ", connection=" + connection() + "}";
+			return "ws{uri=" + fullPath() + ", connection=" + connection() + "}";
 		}
 
-		return method().name() + "{uri=" + uri() + ", connection=" + connection() + "}";
+		return method().name() + "{uri=" + fullPath() + ", connection=" + connection() + "}";
 	}
 
 	@Override
